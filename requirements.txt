@@ -8,3 +8,4 @@ scikit-learn
 scipy
 statsmodels
 openpyxl
+lightgbm
