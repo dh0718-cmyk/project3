@@ -1,1537 +1,2064 @@
 # -*- coding: utf-8 -*-
+import os
 import numpy as np
 import pandas as pd
+import streamlit as st
+import matplotlib.pyplot as plt
+import seaborn as sns
 
-from sklearn.compose import ColumnTransformer
-from sklearn.pipeline import Pipeline
-from sklearn.impute import SimpleImputer
-from sklearn.preprocessing import StandardScaler, OneHotEncoder
-from sklearn.linear_model import LogisticRegression, LinearRegression, Ridge, Lasso, ElasticNet
-from sklearn.neighbors import KNeighborsClassifier
-from sklearn.dummy import DummyClassifier
-from sklearn.tree import DecisionTreeClassifier
-from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
-from sklearn.model_selection import TimeSeriesSplit
-from sklearn.inspection import permutation_importance
 from sklearn.metrics import (
-    accuracy_score, precision_score, recall_score, f1_score,
-    average_precision_score, confusion_matrix,
-    mean_absolute_error, mean_squared_error, r2_score
+    confusion_matrix,
+    accuracy_score,
+    precision_score,
+    recall_score,
+    f1_score
 )
 
-try:
-    from xgboost import XGBClassifier, XGBRegressor
-    XGB = True
-except ImportError:
-    XGB = False
-
-try:
-    from lightgbm import LGBMClassifier, LGBMRegressor
-    LGB = True
-except ImportError:
-    LGB = False
-
-
-# ==================================================
-# 기본 변수 설정
-# ==================================================
-
-TARGETS = ["Depo_THK", "Particle"]
-
-CAT = ["Chamber", "Precursor"]
-
-NUM = [
-    "SiO2 Under SiN depo THK",
-    "SiO2 Under SiN CMP THK",
-    "etch RF reflect power",
-    "ashing time",
-    "pre clean chemical flow rate",
-    "Chuck center temp",
-    "Chuck Edge temp",
-    "Chamber pressure",
-    "Precursor flow rate",
-    "RF Power",
-    "RF reflect Power Max",
-    "Main process time",
-    "PRE PC",
-    "PRE THK AVG"
-]
-
-POST = ["POST THK AVG", "POST PC", "EDGE CENTER"]
-KEYS = ["LOT", "WF", "TKIN time"]
-PRE = ["PRE PC", "PRE THK AVG"]
-FLOW = "pre clean chemical flow rate"
-
-SEED = 42
-
-GRID = np.array([
-    .01, .02, .05, .1, .2, .3, .4, .5,
-    .6, .7, .8, .9, .95, .98, .99, 1.0
-])
+from project3_service import (
+    TARGETS,
+    CAT,
+    NUM,
+    POST,
+    load_data,
+    fixed_features,
+    split_lots,
+    default_specs,
+    label_data,
+    train_cls,
+    train_reg,
+    spec_table,
+    calc_cpk,
+    predict_all,
+    sensor_limits,
+    sensor_status
+)
 
 
 # ==================================================
-# 1. 데이터 전처리
+# 1. Streamlit 기본 설정
 # ==================================================
 
-def load_data(raw):
+st.set_page_config(
+    page_title="PECVD VM & FDC",
+    layout="wide"
+)
 
-    d = raw.copy()
-    d.columns = d.columns.str.strip()
+load_data = st.cache_data(load_data)
 
-    missing = [
-        c for c in KEYS + CAT + NUM + POST
-        if c not in d
-    ]
+train_cls = st.cache_resource(
+    show_spinner=False
+)(train_cls)
 
-    if missing:
-        raise ValueError(
-            "필수 컬럼 누락: " + ", ".join(missing)
-        )
-
-    for c in ["WF", "TKIN time"] + NUM + POST:
-
-        d[c] = pd.to_numeric(
-            d[c],
-            errors="coerce"
-        ).replace(
-            [np.inf, -np.inf],
-            np.nan
-        )
-
-    d = d.dropna(
-        subset=KEYS + [
-            "PRE THK AVG",
-            "PRE PC",
-            "POST THK AVG",
-            "POST PC"
-        ]
-    ).copy()
-
-    d["Depo_THK"] = (
-        d["POST THK AVG"] - d["PRE THK AVG"]
-    )
-
-    d["Particle_raw"] = (
-        d["POST PC"] - d["PRE PC"]
-    )
-
-    d["Particle"] = d["Particle_raw"].clip(lower=0)
-
-    d["Time"] = pd.to_datetime(
-        d["TKIN time"],
-        unit="D",
-        origin="1899-12-30"
-    ).dt.round("s")
-
-    return d.sort_values(
-        ["Time", "LOT", "WF"]
-    ).reset_index(drop=True)
+train_reg = st.cache_resource(
+    show_spinner=False
+)(train_reg)
 
 
-# 고정 학습 변수
-# PRE 계측, POST 계측, Target, ID, 상수 변수 제외
+def plot(fig):
 
-def fixed_features(train):
-
-    return [
-        c for c in NUM + CAT
-        if c not in PRE
-        and train[c].nunique() > 1
-    ]
+    st.pyplot(fig)
+    plt.close(fig)
 
 
-# ==================================================
-# 2. LOT 단위 시간순 분할
-# ==================================================
+def csv_button(label, d, name):
 
-def split_lots(d):
+    st.download_button(
 
-    lots = (
-        d.groupby("LOT")["Time"]
-        .min()
-        .sort_values()
-        .index.tolist()
-    )
+        label,
 
-    a = int(len(lots) * .6)
-    b = int(len(lots) * .8)
+        d.to_csv(
+            index=False
+        ).encode("utf-8-sig"),
 
-    return tuple(
-        d[d["LOT"].isin(x)].copy()
-        for x in (
-            lots[:a],
-            lots[a:b],
-            lots[b:]
-        )
+        name,
+
+        on_click="ignore"
     )
 
 
-def lot_folds(tr):
-
-    lots = (
-        tr.groupby("LOT")["Time"]
-        .min()
-        .sort_values()
-        .index.tolist()
-    )
-
-    if len(lots) < 8:
-
-        raise ValueError(
-            "시간순 교차검증에 최소 8개 Train LOT가 필요합니다."
-        )
-
-    return [
-
-        (
-            k,
-
-            tr[
-                tr["LOT"].isin(
-                    [lots[i] for i in a]
-                )
-            ],
-
-            tr[
-                tr["LOT"].isin(
-                    [lots[i] for i in b]
-                )
-            ]
-        )
-
-        for k, (a, b) in enumerate(
-            TimeSeriesSplit(n_splits=3).split(lots),
-            1
-        )
-    ]
-
-
-# ==================================================
-# 3. SPEC 및 Label 설정
-# ==================================================
-
-def default_specs(tr):
-
-    m = tr["Depo_THK"].mean()
-    s = tr["Depo_THK"].std()
-
-    return {
-
-        "Depo_THK": (
-            float(m - 3 * s),
-            float(m + 3 * s)
-        ),
-
-        "Particle": (
-
-            None,
-
-            float(
-                tr["Particle"].mean()
-                + 3 * tr["Particle"].std()
-            )
-        )
-    }
-
-
-def is_ng(values, spec):
-
-    lo, hi = spec
-
-    v = np.asarray(values)
-
-    return (
-
-        (v > hi)
-
-        | (
-            (v < lo)
-            if lo is not None
-            else False
-        )
-
-    ).astype(int)
-
-
-def label_data(d, specs):
-
-    d = d.copy()
-
-    for t in TARGETS:
-
-        d[t + "_y"] = is_ng(
-            d[t],
-            specs[t]
-        )
-
-    d["Total_y"] = d[
-        [t + "_y" for t in TARGETS]
-    ].max(axis=1)
-
-    return d
-
-
-# ==================================================
-# 4. 평가 지표
-# ==================================================
-
-def cls_scores(y, p, score):
-
-    return {
-
-        "Accuracy":
-            accuracy_score(y, p),
-
-        "Precision":
-            precision_score(
-                y, p, zero_division=0
-            ),
-
-        "Recall":
-            recall_score(
-                y, p, zero_division=0
-            ),
-
-        "F1":
-            f1_score(
-                y, p, zero_division=0
-            ),
-
-        "AP":
-            average_precision_score(y, score)
-            if len(np.unique(y)) == 2
-            else np.nan
-    }
-
-
-def reg_scores(y, p):
-
-    return {
-
-        "MAE":
-            mean_absolute_error(y, p),
-
-        "RMSE":
-            np.sqrt(
-                mean_squared_error(y, p)
-            ),
-
-        "R2":
-            r2_score(y, p)
-    }
-
-
-# ==================================================
-# 5. 전처리 Pipeline
-# ==================================================
-
-def pipe(model, cols):
-
-    num = [
-        c for c in cols
-        if c in NUM
-    ]
-
-    cat = [
-        c for c in cols
-        if c in CAT
-    ]
-
-    pre = ColumnTransformer([
-
-        (
-            "num",
-
-            Pipeline([
-
-                (
-                    "fill",
-                    SimpleImputer(strategy="median")
-                ),
-
-                (
-                    "scale",
-                    StandardScaler()
-                )
-            ]),
-
-            num
-        ),
-
-        (
-            "cat",
-
-            Pipeline([
-
-                (
-                    "fill",
-                    SimpleImputer(
-                        strategy="most_frequent"
-                    )
-                ),
-
-                (
-                    "encode",
-                    OneHotEncoder(
-                        handle_unknown="ignore",
-                        sparse_output=False
-                    )
-                )
-            ]),
-
-            cat
-        )
-    ])
-
-    return Pipeline([
-
-        ("preprocess", pre),
-
-        ("model", model)
-    ])
-
-
-def reg_predict(model, X, t):
-
-    p = model.predict(X)
-
-    return (
-        np.maximum(p, 0)
-        if t == "Particle"
-        else p
-    )
-
-
-# ==================================================
-# 6. 분류 모델 설정
-# ==================================================
-
-def cls_models(a, t):
-
-    y = a[t + "_y"]
-
-    ng = int(y.sum())
-    ok = int((y == 0).sum())
-
-    if not ng or not ok:
-
-        raise ValueError(
-            t + ": 학습에 정상/불량 데이터가 모두 필요합니다."
-        )
-
-    # 정상 / 불량 비율에 따른 자동 가중치
-    # 1:1 Undersampling 사용하지 않음
-
-    ratio = ok / ng
-
-    w = {
-        0: 1.,
-        1: ratio
-    }
-
-    leaf = int(
-        np.clip(
-            np.ceil(min(ok, ng) * .1),
-            5,
-            30
-        )
-    )
-
-    rf = dict(
-
-        n_estimators=100,
-
-        min_samples_leaf=leaf,
-
-        min_samples_split=2 * leaf,
-
-        max_features="sqrt",
-
-        max_samples=.8,
-
-        class_weight=w,
-
-        random_state=SEED,
-
-        n_jobs=2
-    )
-
-    models = {
-
-        "Dummy (기준)":
-
-            DummyClassifier(
-                strategy="prior"
-            ),
-
-        "Tree (유량만)":
-
-            DecisionTreeClassifier(
-                max_depth=2,
-                min_samples_leaf=5,
-                class_weight=w,
-                random_state=SEED
-            ),
-
-        "Decision Tree":
-
-            DecisionTreeClassifier(
-                max_depth=2,
-                min_samples_leaf=leaf,
-                class_weight=w,
-                random_state=SEED
-            ),
-
-        "Logistic":
-
-            LogisticRegression(
-                max_iter=2000,
-                C=.1,
-                class_weight=w
-            ),
-
-        "KNN":
-
-            KNeighborsClassifier(
-                n_neighbors=min(11, len(a))
-            ),
-
-        "RF depth=2":
-
-            RandomForestClassifier(
-                max_depth=2,
-                **rf
-            ),
-
-        "RF depth=4":
-
-            RandomForestClassifier(
-                max_depth=4,
-                **rf
-            )
-    }
-
-    if XGB:
-
-        models["XGBoost"] = XGBClassifier(
-
-            n_estimators=100,
-
-            max_depth=2,
-
-            learning_rate=.05,
-
-            min_child_weight=5,
-
-            gamma=.1,
-
-            subsample=.8,
-
-            colsample_bytree=.8,
-
-            reg_alpha=.1,
-
-            reg_lambda=5,
-
-            scale_pos_weight=ratio,
-
-            eval_metric="logloss",
-
-            random_state=SEED,
-
-            n_jobs=2
-        )
-
-    if LGB:
-
-        models["LightGBM"] = LGBMClassifier(
-
-            n_estimators=100,
-
-            max_depth=3,
-
-            num_leaves=7,
-
-            learning_rate=.05,
-
-            min_child_samples=leaf,
-
-            subsample=.8,
-
-            subsample_freq=1,
-
-            colsample_bytree=.8,
-
-            reg_alpha=.1,
-
-            reg_lambda=5,
-
-            class_weight=w,
-
-            verbosity=-1,
-
-            random_state=SEED,
-
-            n_jobs=2
-        )
-
-    return models, ratio
-
-
-# ==================================================
-# 7. 분류 임계값
-# ==================================================
-
-def binary(s, threshold):
-
-    return (
-        np.asarray(s) >= threshold
-    ).astype(int)
-
-
-def best_threshold(y, s):
-
-    if len(np.unique(y)) != 2:
-
-        return .5
-
-    return float(
-
-        max(
-
-            GRID,
-
-            key=lambda x: (
-
-                f1_score(
-                    y,
-                    binary(s, x),
-                    zero_division=0
-                ),
-
-                recall_score(
-                    y,
-                    binary(s, x),
-                    zero_division=0
-                ),
-
-                -abs(x - .5)
-            )
-        )
-    )
-
-
-# ==================================================
-# 8. 분류 모델 학습 및 선정
-# ==================================================
-
-def train_cls(tr, va, te, features, t):
-
-    ycol = t + "_y"
-
-    models, ratio = cls_models(tr, t)
-
-    folds = lot_folds(tr)
-
-    rows = []
-    kept = {}
-
-    for order, (name, est) in enumerate(
-        models.items()
+def metrics(d, keys):
+
+    for col, k in zip(
+        st.columns(len(keys)),
+        keys
     ):
 
-        # 단일 유량 모델과 전체 공정 변수 모델 비교
-
-        cols = (
-
-            [FLOW]
-
-            if name == "Tree (유량만)"
-
-            else features
+        col.metric(
+            k,
+            f"{d[k]:.3f}"
         )
 
-        if not all(
-            c in features for c in cols
-        ):
 
-            continue
+def cm_plot(y, p, title):
 
-        ys = []
-        ss = []
-        ps = []
-        detail = []
+    fig, ax = plt.subplots(
+        figsize=(4.8, 3.4)
+    )
 
-        for k, a, b in folds:
+    sns.heatmap(
 
-            if a[ycol].nunique() < 2:
+        confusion_matrix(
+            y,
+            p,
+            labels=[0, 1]
+        ),
 
-                continue
+        annot=True,
 
-            fm, _ = cls_models(a, t)
+        fmt="d",
 
-            fp = pipe(
+        cmap="Blues",
 
-                fm[name],
+        xticklabels=["OK", "NG"],
 
-                cols
+        yticklabels=["OK", "NG"],
 
-            ).fit(
+        ax=ax,
 
-                a[cols],
+        cbar=False
+    )
 
-                a[ycol]
-            )
+    ax.set(
 
-            score = fp.predict_proba(
-                b[cols]
-            )[:, 1]
+        xlabel="Predicted",
 
-            # 해당 Fold보다 앞선 검증 예측만 이용
-            # 첫 Fold는 임계값 0.5 적용
+        ylabel="Actual",
 
-            threshold = best_threshold(
-                ys,
-                ss
-            )
+        title=title
+    )
 
-            pred = binary(
-                score,
-                threshold
-            )
+    plot(fig)
 
-            m = cls_scores(
-                b[ycol],
-                pred,
-                score
-            )
 
-            detail.append({
+def importance_plot(imp, label):
 
-                "Fold": k,
+    fig, ax = plt.subplots(
 
-                "검증 Wafer": len(b),
-
-                "실제 NG": int(b[ycol].sum()),
-
-                "임계값": threshold,
-
-                "AP": m["AP"],
-
-                "F1": m["F1"],
-
-                "Recall": m["Recall"]
-            })
-
-            ys.extend(
-                b[ycol].tolist()
-            )
-
-            ss.extend(
-                score.tolist()
-            )
-
-            ps.extend(
-                pred.tolist()
-            )
-
-        if len(np.unique(ys)) != 2:
-
-            raise ValueError(
-                t + ": 내부 검증에 정상/불량 데이터가 모두 필요합니다."
-            )
-
-        cv = cls_scores(
-            ys,
-            ps,
-            ss
+        figsize=(
+            9,
+            max(2.4, .34 * len(imp) + 1)
         )
+    )
 
-        # 전체 Train 내부 검증 예측으로 최종 임계값 선정
+    s = imp.sort_values()
 
-        threshold = best_threshold(
-            ys,
-            ss
-        )
+    ax.barh(
 
-        fitted = pipe(
+        s.index,
 
-            est,
+        s.values,
 
-            cols
+        color="#367DC0"
+    )
 
-        ).fit(
+    ax.axvline(
 
-            tr[cols],
+        0,
 
-            tr[ycol]
-        )
+        color="gray",
 
-        vs = fitted.predict_proba(
-            va[cols]
-        )[:, 1]
+        linewidth=.8
+    )
 
-        vp = binary(
-            vs,
-            threshold
-        )
+    ax.set_xlabel(label)
 
-        vm = cls_scores(
-            va[ycol],
-            vp,
-            vs
-        )
+    fig.tight_layout()
 
-        rows.append({
+    plot(fig)
 
-            "Model": name,
 
-            "CV AP": cv["AP"],
+st.title("PECVD Virtual Metrology & FDC")
 
-            "CV F1": cv["F1"],
 
-            "CV Recall": cv["Recall"],
+# ==================================================
+# 2. 데이터 불러오기
+# ==================================================
 
-            "Validation F1": vm["F1"],
+file = st.sidebar.file_uploader(
 
-            "_order": order
-        })
+    "CSV 업로드",
 
-        kept[name] = (
+    type=["csv"]
+)
 
-            fitted,
+if file is not None:
 
-            cols,
+    raw = pd.read_csv(file)
 
-            threshold,
+elif os.path.exists(
+    "data/semi_process_data2.csv"
+):
 
-            vm,
+    raw = pd.read_csv(
+        "data/semi_process_data2.csv"
+    )
 
-            vp,
+elif os.path.exists(
+    "semi_process_data2.csv"
+):
 
-            pd.DataFrame(detail)
-        )
+    raw = pd.read_csv(
+        "semi_process_data2.csv"
+    )
 
-    # 시간순 CV AP 기준 모델 선정
-    # 동률이면 CV F1, Recall 순으로 선정
+else:
 
-    table = pd.DataFrame(rows).sort_values(
+    st.info(
+        "semi_process_data2.csv 파일을 업로드하세요."
+    )
+
+    st.stop()
+
+
+try:
+
+    df = load_data(raw)
+
+    train, val, test = split_lots(df)
+
+except ValueError as e:
+
+    st.error(str(e))
+
+    st.stop()
+
+
+if min(
+    len(train),
+    len(val),
+    len(test)
+) == 0:
+
+    st.error(
+        "시간순 분할에 충분한 LOT가 필요합니다."
+    )
+
+    st.stop()
+
+
+# ==================================================
+# 3. SPEC 설정
+# ==================================================
+
+specs = default_specs(train)
+
+with st.sidebar.expander(
+    "SPEC 설정",
+    expanded=False
+):
+
+    mode = st.radio(
+
+        "기준",
 
         [
-            "CV AP",
-            "CV F1",
-            "CV Recall",
-            "_order"
-        ],
-
-        ascending=[
-            False,
-            False,
-            False,
-            True
+            "Train 3σ (임시)",
+            "직접 입력"
         ]
-
-    ).drop(
-        columns="_order"
-    ).reset_index(drop=True)
-
-    # Dummy는 성능 비교용 기준
-
-    name = table[
-        table.Model != "Dummy (기준)"
-    ].iloc[0]["Model"]
-
-    model, cols, threshold, vm, vp, detail = kept[name]
-
-    # 최종 Test 평가
-
-    score = model.predict_proba(
-        te[cols]
-    )[:, 1]
-
-    pred = binary(
-        score,
-        threshold
     )
 
-    # Validation AP 감소량 기준 변수 중요도
+    if mode == "직접 입력":
 
-    imp = permutation_importance(
+        l = st.number_input(
 
-        model,
+            "Depo LSL (Å)",
 
-        va[cols],
+            value=3800.
+        )
 
-        va[ycol],
+        u = st.number_input(
 
-        n_repeats=3,
+            "Depo USL (Å)",
 
-        random_state=SEED,
+            value=4200.
+        )
 
-        scoring=lambda m, X, y:
+        pu = st.number_input(
 
-            average_precision_score(
-                y,
-                m.predict_proba(X)[:, 1]
+            "Particle USL",
+
+            min_value=0.,
+
+            value=round(
+                specs["Particle"][1],
+                2
+            )
+        )
+
+        if l >= u:
+
+            st.error(
+                "LSL은 USL보다 작아야 합니다."
             )
 
-            if len(np.unique(y)) == 2
+            st.stop()
 
-            else 0.
+        specs = {
+
+            "Depo_THK": (l, u),
+
+            "Particle": (None, pu)
+        }
+
+    else:
+
+        st.caption(
+            "Train 평균±3σ는 임시 Label 기준입니다."
+        )
+
+
+df, train, val, test = [
+
+    label_data(x, specs)
+
+    for x in (
+        df,
+        train,
+        val,
+        test
+    )
+]
+
+# 학습 변수 자동 고정
+
+features = fixed_features(train)
+
+if not features:
+
+    st.error(
+        "학습할 공정 변수가 없습니다."
     )
 
-    return {
-
-        "name": name,
-
-        "model": model,
-
-        "features": cols,
-
-        "threshold": threshold,
-
-        "ratio": ratio,
-
-        "table": table,
-
-        "val": vm,
-
-        "val_pred": vp,
-
-        "test": cls_scores(
-            te[ycol],
-            pred,
-            score
-        ),
-
-        "pred": pred,
-
-        "folds": detail,
-
-        "importance": pd.Series(
-
-            imp.importances_mean,
-
-            index=cols
-
-        ).sort_values(ascending=False)
-    }
+    st.stop()
 
 
 # ==================================================
-# 9. 회귀 모델 설정
+# 4. 분석 메뉴
 # ==================================================
 
-def reg_models(n):
+page = st.sidebar.radio(
 
-    leaf = int(
+    "분석 메뉴",
 
-        np.clip(
-            np.ceil(n * .003),
-            5,
-            30
-        )
+    [
+        "데이터 검색",
+        "Histogram",
+        "Line Chart",
+        "상관관계",
+        "SPEC / Cpk",
+        "분류 모델",
+        "회귀 모델",
+        "유 / 불 확인",
+        "Target 예측",
+        "실시간 FDC"
+    ]
+)
+
+target = (
+
+    st.sidebar.selectbox(
+        "Target",
+        TARGETS
     )
 
-    rf = dict(
+    if page in [
 
-        n_estimators=100,
+        "상관관계",
 
-        min_samples_leaf=leaf,
+        "분류 모델",
 
-        min_samples_split=2 * leaf,
+        "회귀 모델"
+    ]
 
-        max_features=.8,
+    else "Depo_THK"
+)
 
-        max_samples=.8,
 
-        random_state=SEED,
+def get_cls(t):
 
-        n_jobs=2
-    )
+    return train_cls(
 
-    models = {
+        train,
 
-        "Linear":
-            LinearRegression(),
+        val,
 
-        "Ridge":
-            Ridge(alpha=10),
+        test,
 
-        "Lasso":
-            Lasso(
-                alpha=1,
-                max_iter=5000
-            ),
-
-        "ElasticNet":
-            ElasticNet(
-                alpha=1,
-                l1_ratio=.5,
-                max_iter=5000
-            ),
-
-        "RF depth=4":
-            RandomForestRegressor(
-                max_depth=4,
-                **rf
-            ),
-
-        "RF depth=8":
-            RandomForestRegressor(
-                max_depth=8,
-                **rf
-            )
-    }
-
-    if XGB:
-
-        models["XGBoost"] = XGBRegressor(
-
-            n_estimators=100,
-
-            max_depth=3,
-
-            learning_rate=.05,
-
-            min_child_weight=5,
-
-            subsample=.8,
-
-            colsample_bytree=.8,
-
-            reg_alpha=.1,
-
-            reg_lambda=5,
-
-            random_state=SEED,
-
-            n_jobs=2
-        )
-
-    if LGB:
-
-        models["LightGBM"] = LGBMRegressor(
-
-            n_estimators=100,
-
-            max_depth=4,
-
-            num_leaves=15,
-
-            learning_rate=.05,
-
-            min_child_samples=leaf,
-
-            subsample=.8,
-
-            subsample_freq=1,
-
-            colsample_bytree=.8,
-
-            reg_alpha=.1,
-
-            reg_lambda=5,
-
-            verbosity=-1,
-
-            random_state=SEED,
-
-            n_jobs=2
-        )
-
-    return models
-
-
-# ==================================================
-# 10. 회귀 모델 학습 및 선정
-# ==================================================
-
-def train_reg(tr, va, te, features, t):
-
-    folds = lot_folds(tr)
-
-    rows = []
-    kept = {}
-
-    for order, (name, est) in enumerate(
-        reg_models(len(tr)).items()
-    ):
-
-        model = pipe(
-
-            est,
-
-            features
-
-        ).fit(
-
-            tr[features],
-
-            tr[t]
-        )
-
-        vp = reg_predict(
-
-            model,
-
-            va[features],
-
-            t
-        )
-
-        vm = reg_scores(
-            va[t],
-            vp
-        )
-
-        ys = []
-        ps = []
-        detail = []
-
-        for k, a, b in folds:
-
-            fm = pipe(
-
-                reg_models(len(a))[name],
-
-                features
-
-            ).fit(
-
-                a[features],
-
-                a[t]
-            )
-
-            p = reg_predict(
-
-                fm,
-
-                b[features],
-
-                t
-            )
-
-            ys.extend(
-                b[t].tolist()
-            )
-
-            ps.extend(
-                p.tolist()
-            )
-
-            detail.append({
-
-                "Fold": k,
-
-                **reg_scores(b[t], p)
-            })
-
-        cv = reg_scores(
-            ys,
-            ps
-        )
-
-        rows.append({
-
-            "Model": name,
-
-            "CV RMSE": cv["RMSE"],
-
-            "Validation MAE": vm["MAE"],
-
-            "Validation RMSE": vm["RMSE"],
-
-            "Validation R2": vm["R2"],
-
-            "_order": order
-        })
-
-        kept[name] = (
-
-            model,
-
-            vm,
-
-            pd.DataFrame(detail)
-        )
-
-    # 시간순 교차검증 RMSE가 가장 작은 모델 선정
-
-    table = pd.DataFrame(rows).sort_values(
-
-        ["CV RMSE", "_order"]
-
-    ).drop(
-
-        columns="_order"
-
-    ).reset_index(drop=True)
-
-    name = table.iloc[0]["Model"]
-
-    model, vm, detail = kept[name]
-
-    pred = reg_predict(
-
-        model,
-
-        te[features],
+        features,
 
         t
     )
 
-    imp = permutation_importance(
 
-        model,
+def get_reg(t):
 
-        va[features],
+    return train_reg(
 
-        va[t],
+        train,
 
-        n_repeats=3,
+        val,
 
-        random_state=SEED,
+        test,
 
-        scoring=lambda m, X, y:
+        features,
 
-            -mean_absolute_error(
+        t
+    )
+
+
+# ==================================================
+# 5. 데이터 검색
+# ==================================================
+
+if page == "데이터 검색":
+
+    a, b, c, d = st.columns(4)
+
+    a.metric(
+        "Wafer",
+        len(df)
+    )
+
+    b.metric(
+        "LOT",
+        df.LOT.nunique()
+    )
+
+    c.metric(
+        "불량 Wafer",
+        int(df.Total_y.sum())
+    )
+
+    d.metric(
+
+        "불량률",
+
+        f"{100 * df.Total_y.mean():.2f}%"
+    )
+
+    st.dataframe(
+
+        pd.DataFrame([
+
+            {
+
+                "구분": n,
+
+                "Wafer": len(x),
+
+                "LOT": x.LOT.nunique(),
+
+                "THK NG":
+                    int(x.Depo_THK_y.sum()),
+
+                "Particle NG":
+                    int(x.Particle_y.sum())
+            }
+
+            for n, x in [
+
+                ("Train", train),
+
+                ("Validation", val),
+
+                ("Test", test)
+            ]
+        ]),
+
+        hide_index=True,
+
+        width="stretch"
+    )
+
+    q = st.text_input(
+        "LOT 검색"
+    )
+
+    out = df[
+
+        df.LOT.astype(str).str.contains(
+
+            q,
+
+            case=False,
+
+            regex=False
+        )
+    ]
+
+    wf = st.text_input(
+        "Wafer 번호 (선택)"
+    )
+
+    if wf.strip():
+
+        n = pd.to_numeric(
+            wf,
+            errors="coerce"
+        )
+
+        out = out[
+            out.WF.eq(n)
+        ]
+
+    for c in CAT:
+
+        selection = st.multiselect(
+
+            c,
+
+            sorted(
+                df[c].dropna().unique()
+            )
+        )
+
+        if selection:
+
+            out = out[
+                out[c].isin(selection)
+            ]
+
+    state = st.selectbox(
+
+        "실제 판정",
+
+        [
+            "전체",
+            "OK",
+            "NG"
+        ]
+    )
+
+    if state != "전체":
+
+        out = out[
+
+            out.Total_y.eq(
+                int(state == "NG")
+            )
+        ]
+
+    st.dataframe(
+
+        out,
+
+        width="stretch",
+
+        hide_index=True
+    )
+
+    csv_button(
+
+        "검색 결과 CSV",
+
+        out,
+
+        "filtered.csv"
+    )
+
+
+# ==================================================
+# 6. Histogram
+# ==================================================
+
+elif page == "Histogram":
+
+    col = st.selectbox(
+
+        "Variable",
+
+        NUM + POST + TARGETS
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(10, 4)
+    )
+
+    ax.hist(
+
+        df[col].dropna(),
+
+        bins=st.slider(
+            "Bins",
+            10,
+            100,
+            40
+        ),
+
+        color="#397ECB"
+    )
+
+    for x in specs.get(col, ()):
+
+        if x is not None:
+
+            ax.axvline(
+
+                x,
+
+                color="red",
+
+                linestyle="--"
+            )
+
+    ax.set(
+
+        xlabel=col,
+
+        ylabel="Count"
+    )
+
+    plot(fig)
+
+    st.dataframe(
+
+        df[col].describe().to_frame("Value")
+    )
+
+    group = st.selectbox(
+
+        "그룹 비교",
+
+        CAT
+    )
+
+    fig, ax = plt.subplots(
+        figsize=(10, 4)
+    )
+
+    sns.boxplot(
+
+        data=df,
+
+        x=group,
+
+        y=col,
+
+        ax=ax
+    )
+
+    plot(fig)
+
+
+# ==================================================
+# 7. Line Chart
+# ==================================================
+
+elif page == "Line Chart":
+
+    col = st.selectbox(
+
+        "Variable",
+
+        NUM + POST + TARGETS
+    )
+
+    unit = st.radio(
+
+        "표시 단위",
+
+        [
+            "Wafer",
+            "LOT 평균"
+        ],
+
+        horizontal=True
+    )
+
+    if unit == "Wafer":
+
+        xy = df[
+            ["Time", col]
+        ]
+
+    else:
+
+        xy = df.groupby("LOT").agg(
+
+            Time=("Time", "min"),
+
+            Value=(col, "mean")
+
+        ).rename(
+
+            columns={"Value": col}
+
+        ).sort_values("Time")
+
+    fig, ax = plt.subplots(
+        figsize=(11, 4)
+    )
+
+    ax.plot(
+
+        xy.Time,
+
+        xy[col],
+
+        linewidth=.8
+    )
+
+    for x in specs.get(col, ()):
+
+        if x is not None:
+
+            ax.axhline(
+
+                x,
+
+                color="red",
+
+                linestyle="--"
+            )
+
+    ax.axvline(
+
+        val.Time.min(),
+
+        color="orange",
+
+        linestyle=":",
+
+        label="Validation"
+    )
+
+    ax.axvline(
+
+        test.Time.min(),
+
+        color="purple",
+
+        linestyle=":",
+
+        label="Test"
+    )
+
+    ax.set_ylabel(col)
+
+    ax.legend()
+
+    fig.autofmt_xdate()
+
+    plot(fig)
+
+
+# ==================================================
+# 8. 상관관계
+# ==================================================
+
+elif page == "상관관계":
+
+    st.caption(
+
+        "Train의 공정 변수와 Target 간 Pearson 상관계수"
+    )
+
+    cols = [
+
+        c for c in features
+
+        if c in NUM
+
+    ] + TARGETS
+
+    corr = train[cols].corr()
+
+    fig, ax = plt.subplots(
+        figsize=(11, 8)
+    )
+
+    sns.heatmap(
+
+        corr,
+
+        cmap="coolwarm",
+
+        center=0,
+
+        vmin=-1,
+
+        vmax=1,
+
+        annot=True,
+
+        fmt=".2f",
+
+        ax=ax
+    )
+
+    fig.tight_layout()
+
+    plot(fig)
+
+    st.bar_chart(
+
+        corr.loc[
+
+            [
+                c for c in cols
+                if c not in TARGETS
+            ],
+
+            target
+
+        ].sort_values()
+    )
+
+    for c in CAT:
+
+        st.dataframe(
+
+            train.groupby(c)[target].agg(
+                [
+                    "count",
+                    "mean",
+                    "std"
+                ]
+            )
+        )
+
+    st.caption(
+
+        "상관관계는 원인과 결과를 증명하지 않습니다."
+    )
+
+
+# ==================================================
+# 9. SPEC / Cpk
+# ==================================================
+
+elif page == "SPEC / Cpk":
+
+    st.caption(
+
+        "관리한계(3σ)와 제품 SPEC은 다릅니다. "
+
+        "LSL/USL을 입력하세요."
+    )
+
+    edited = st.data_editor(
+
+        spec_table(train, specs),
+
+        disabled=[
+
+            "Feature",
+
+            "Train mean",
+
+            "3σ LCL",
+
+            "3σ UCL"
+        ],
+
+        width="stretch"
+    )
+
+    st.dataframe(
+
+        calc_cpk(
+            df,
+            edited
+        ).round(4),
+
+        width="stretch",
+
+        hide_index=True
+    )
+
+    st.caption(
+
+        "Cpk는 LOT 내 pooled σ, Ppk는 전체 σ를 사용합니다. "
+
+        "이 표의 SPEC 변경은 Cpk·Ppk에만 적용됩니다."
+    )
+
+
+# ==================================================
+# 10. 분류 모델
+# ==================================================
+
+elif page == "분류 모델":
+
+    try:
+
+        with st.spinner(
+            "분류 모델 학습 중..."
+        ):
+
+            r = get_cls(target)
+
+        # 모델 비교표: 핵심 지표만 표시
+
+        st.subheader(
+            "모델 비교"
+        )
+
+        st.dataframe(
+
+            r["table"].round(4),
+
+            hide_index=True,
+
+            width="stretch"
+        )
+
+        st.caption(
+
+            "CV는 Train 내부 시간순 LOT 검증입니다. "
+
+            "AP는 희소 불량의 구분 능력, "
+
+            "F1은 정밀도·재현율의 균형을 평가합니다. "
+
+            "CV F1/Recall은 이전 Fold의 임계값"
+
+            "(첫 Fold 0.5)을 적용합니다."
+        )
+
+        best = r["table"][
+
+            r["table"].Model == r["name"]
+
+        ].iloc[0]
+
+        st.success(
+
+            "선정 모델: " + r["name"]
+        )
+
+        st.write(
+
+            f"선정 이유: 후보 중 시간순 CV AP "
+
+            f"{best['CV AP']:.3f}를 우선 비교하여 선정했습니다. "
+
+            "동률이면 CV F1, Recall 순으로 비교합니다. "
+
+            "Dummy는 비교 기준입니다."
+        )
+
+        st.caption(
+
+            f"최종 분류 임계값: {r['threshold']:.2f} "
+
+            "(Train 내부 검증의 F1 최대화) · "
+
+            f"Train 불량률 기반 가중치 1:{r['ratio']:.2f} "
+
+            "(KNN 제외)"
+        )
+
+        # 선정 모델 최종 성능
+
+        st.subheader(
+            "최종 Test 성능"
+        )
+
+        metrics(
+
+            r["test"],
+
+            [
+                "Accuracy",
+                "Precision",
+                "Recall",
+                "F1"
+            ]
+        )
+
+        a, b = st.columns(2)
+
+        with a:
+
+            cm_plot(
+
+                val[target + "_y"],
+
+                r["val_pred"],
+
+                "Validation"
+            )
+
+        with b:
+
+            cm_plot(
+
+                test[target + "_y"],
+
+                r["pred"],
+
+                "Test"
+            )
+
+        st.caption(
+
+            f"Validation 실제 NG "
+
+            f"{int(val[target + '_y'].sum())}장 / "
+
+            f"Test 실제 NG "
+
+            f"{int(test[target + '_y'].sum())}장. "
+
+            "Validation F1이 1이어도 시간순 검증 성능과 "
+
+            "불량 유형을 함께 봐야 합니다."
+        )
+
+        # 핵심 영향 변수만 표시
+
+        st.subheader(
+            "핵심 영향 변수"
+        )
+
+        importance_plot(
+
+            r["importance"],
+
+            "Validation AP decrease"
+        )
+
+        # 자세한 내용은 필요할 때만 펼쳐서 확인
+
+        with st.expander(
+            "시간순 검증 및 학습 변수 상세"
+        ):
+
+            st.dataframe(
+
+                r["folds"].round(4),
+
+                hide_index=True,
+
+                width="stretch"
+            )
+
+            st.write(
+
+                ", ".join(
+                    r["features"]
+                )
+            )
+
+            st.caption(
+
+                "PRE 계측, POST 계측, ID 및 상수 변수는 "
+
+                "기본 입력에서 제외됩니다. "
+
+                "유량 단일 Tree는 비교 후보입니다."
+            )
+
+    except ValueError as e:
+
+        st.error(str(e))
+
+
+# ==================================================
+# 11. 회귀 모델
+# ==================================================
+
+elif page == "회귀 모델":
+
+    try:
+
+        with st.spinner(
+            "회귀 모델 학습 중..."
+        ):
+
+            r = get_reg(target)
+
+        st.subheader(
+            "모델 비교"
+        )
+
+        st.dataframe(
+
+            r["table"].round(4),
+
+            hide_index=True,
+
+            width="stretch"
+        )
+
+        st.success(
+
+            "선정 모델: " + r["name"]
+        )
+
+        st.write(
+
+            "선정 이유: 미래 LOT 예측 오차를 평가한 "
+
+            f"시간순 CV RMSE "
+
+            f"{r['table'].iloc[0]['CV RMSE']:.2f}가 "
+
+            "가장 작습니다."
+        )
+
+        st.caption(
+
+            "RMSE·MAE는 작을수록, R²는 클수록 좋습니다."
+        )
+
+        st.subheader(
+            "최종 Test 성능"
+        )
+
+        metrics(
+
+            r["test"],
+
+            [
+                "MAE",
+                "RMSE",
+                "R2"
+            ]
+        )
+
+        a, b = st.columns(2)
+
+        with a:
+
+            fig, ax = plt.subplots(
+                figsize=(5, 4)
+            )
+
+            y = test[target]
+
+            p = r["pred"]
+
+            ax.scatter(
 
                 y,
 
-                reg_predict(m, X, t)
-            )
-    )
+                p,
 
-    return {
+                s=12,
 
-        "name": name,
-
-        "model": model,
-
-        "features": features,
-
-        "table": table,
-
-        "val": vm,
-
-        "test": reg_scores(
-            te[t],
-            pred
-        ),
-
-        "pred": pred,
-
-        "folds": detail,
-
-        "importance": pd.Series(
-
-            imp.importances_mean,
-
-            index=features
-
-        ).sort_values(ascending=False)
-    }
-
-
-# ==================================================
-# 11. Cpk / Ppk 계산
-# ==================================================
-
-def spec_table(tr, specs):
-
-    return pd.DataFrame([
-
-        {
-
-            "Feature": c,
-
-            "Train mean":
-                tr[c].mean(),
-
-            "3σ LCL":
-                tr[c].mean() - 3 * tr[c].std(),
-
-            "3σ UCL":
-                tr[c].mean() + 3 * tr[c].std(),
-
-            "LSL":
-                specs.get(c, (None, None))[0],
-
-            "USL":
-                specs.get(c, (None, None))[1]
-        }
-
-        for c in NUM + TARGETS
-    ])
-
-
-def calc_cpk(d, edited):
-
-    rows = []
-
-    for r in edited.to_dict("records"):
-
-        c = r["Feature"]
-        lo = r["LSL"]
-        hi = r["USL"]
-
-        x = d[c].dropna()
-
-        g = d.groupby("LOT")[c].agg(
-            ["count", "var"]
-        )
-
-        g = g[g["count"] > 1]
-
-        dof = (
-            g["count"] - 1
-        ).sum()
-
-        within = (
-
-            np.sqrt(
-
-                (
-                    (g["count"] - 1)
-                    * g["var"]
-                ).sum() / dof
+                alpha=.5
             )
 
-            if dof > 0
+            lo = min(
+                y.min(),
+                p.min()
+            )
 
-            else np.nan
+            hi = max(
+                y.max(),
+                p.max()
+            )
+
+            ax.plot(
+
+                [lo, hi],
+
+                [lo, hi],
+
+                "r--"
+            )
+
+            ax.set(
+
+                xlabel="Actual",
+
+                ylabel="Predicted",
+
+                title="Actual vs Predicted"
+            )
+
+            plot(fig)
+
+        with b:
+
+            fig, ax = plt.subplots(
+                figsize=(5, 4)
+            )
+
+            ax.scatter(
+
+                r["pred"],
+
+                test[target] - r["pred"],
+
+                s=12,
+
+                alpha=.5
+            )
+
+            ax.axhline(
+
+                0,
+
+                color="red",
+
+                linestyle="--"
+            )
+
+            ax.set(
+
+                xlabel="Predicted",
+
+                ylabel="Residual",
+
+                title="Prediction Error"
+            )
+
+            plot(fig)
+
+        st.subheader(
+            "핵심 영향 변수"
         )
 
-        overall = x.std()
+        importance_plot(
 
-        distances = (
+            r["importance"],
 
-            [x.mean() - lo]
-
-            if pd.notna(lo)
-
-            else []
-
-        ) + (
-
-            [hi - x.mean()]
-
-            if pd.notna(hi)
-
-            else []
+            "Validation MAE increase"
         )
 
-        valid = not (
+        with st.expander(
+            "시간순 검증 상세"
+        ):
 
-            pd.notna(lo)
+            st.dataframe(
 
-            and pd.notna(hi)
+                r["folds"].round(4),
 
-            and lo >= hi
-        )
+                hide_index=True,
 
-        dist = (
+                width="stretch"
+            )
 
-            min(distances)
+    except ValueError as e:
 
-            if distances and valid
-
-            else np.nan
-        )
-
-        rows.append({
-
-            "Feature": c,
-
-            "Mean": x.mean(),
-
-            "Within σ": within,
-
-            "Overall σ": overall,
-
-            "Cpk":
-
-                dist / (3 * within)
-
-                if within > 0
-
-                else np.nan,
-
-            "Ppk":
-
-                dist / (3 * overall)
-
-                if overall > 0
-
-                else np.nan
-        })
-
-    return pd.DataFrame(rows)
+        st.error(str(e))
 
 
 # ==================================================
-# 12. 통합 VM / FDC 예측
+# 12. 통합 예측 모델 준비
 # ==================================================
 
-def predict_all(
-    X, specs, classifiers, regressors
-):
+if page in [
 
-    result = pd.DataFrame(
-        index=X.index
-    )
+    "유 / 불 확인",
 
-    for t in TARGETS:
+    "Target 예측",
 
-        c = classifiers[t]
-        r = regressors[t]
+    "실시간 FDC"
+]:
 
-        score = c["model"].predict_proba(
+    try:
 
-            X[c["features"]]
+        with st.spinner(
+            "예측 모델 준비 중..."
+        ):
 
-        )[:, 1]
+            classifiers = {
 
-        p = reg_predict(
+                t: get_cls(t)
 
-            r["model"],
+                for t in TARGETS
+            }
 
-            X[r["features"]],
+            regressors = {
 
-            t
-        )
+                t: get_reg(t)
 
-        result[t + "_score"] = score
+                for t in TARGETS
+            }
 
-        result[t + "_Class"] = binary(
+    except ValueError as e:
 
-            score,
+        st.error(str(e))
 
-            c["threshold"]
-        )
+        st.stop()
 
-        result[t + "_VM"] = p
 
-        result[t + "_VM_NG"] = is_ng(
+# ==================================================
+# 13. 유 / 불 확인
+# ==================================================
 
-            p,
+if page == "유 / 불 확인":
 
-            specs[t]
-        )
+    result = pd.concat(
 
-    flags = [
+        [
 
-        t + s
+            test[
 
-        for t in TARGETS
+                ["LOT", "WF", "Time"]
 
-        for s in [
-            "_Class",
-            "_VM_NG"
-        ]
-    ]
+                + TARGETS
 
-    # 분류 불량 또는 회귀 SPEC 이탈 발생 시 HOLD
+                + ["Total_y"]
+            ],
 
-    result["Interlock"] = np.where(
+            predict_all(
 
-        result[flags].max(axis=1) > 0,
+                test,
 
-        "HOLD",
+                specs,
 
-        "PASS"
-    )
+                classifiers,
 
-    # HOLD 상세 원인 기록
-
-    def reason(row):
-
-        why = []
-
-        for t in TARGETS:
-
-            if row[t + "_Class"]:
-
-                why.append(
-                    t + " 분류 NG"
-                )
-
-            if row[t + "_VM_NG"]:
-
-                why.append(
-                    t + " VM SPEC 이탈"
-                )
-
-        return (
-
-            " / ".join(why)
-
-            if why
-
-            else "-"
-        )
-
-    result["Reason"] = result.apply(
-
-        reason,
+                regressors
+            )
+        ],
 
         axis=1
     )
 
-    return result
+    y = result.Total_y
 
+    p = result.Interlock.eq(
+        "HOLD"
+    ).astype(int)
 
-# ==================================================
-# 13. FDC Sensor Monitoring
-# ==================================================
+    a, b, c = st.columns(3)
 
-def sensor_limits(tr, monitor):
+    a.metric(
 
-    return {
+        "PASS",
 
-        c: (
+        int((p == 0).sum())
+    )
 
-            tr[c].mean() - 3 * tr[c].std(),
+    b.metric(
 
-            tr[c].mean() + 3 * tr[c].std()
+        "HOLD",
+
+        int(p.sum())
+    )
+
+    c.metric(
+
+        "실제 NG 미검출",
+
+        int(
+
+            (
+                (y == 1)
+
+                & (p == 0)
+            ).sum()
         )
+    )
 
-        for c in monitor
-    }
-
-
-def sensor_status(row, limits):
-
-    return pd.DataFrame([
+    metrics(
 
         {
 
-            "Sensor": c,
+            "Accuracy":
+                accuracy_score(y, p),
 
-            "Value": row[c],
+            "Precision":
+                precision_score(
+                    y, p,
+                    zero_division=0
+                ),
 
-            "LCL": lo,
+            "Recall":
+                recall_score(
+                    y, p,
+                    zero_division=0
+                ),
 
-            "UCL": hi,
-
-            "Status":
-
-                "MISSING"
-
-                if pd.isna(row[c])
-
-                else (
-
-                    "CHECK"
-
-                    if row[c] < lo or row[c] > hi
-
-                    else "NORMAL"
+            "F1":
+                f1_score(
+                    y, p,
+                    zero_division=0
                 )
-        }
+        },
 
-        for c, (lo, hi) in limits.items()
-    ])
+        [
+            "Accuracy",
+            "Precision",
+            "Recall",
+            "F1"
+        ]
+    )
+
+    cm_plot(
+
+        y,
+
+        p,
+
+        "Combined Test"
+    )
+
+    st.caption(
+
+        "THK 또는 Particle의 분류 NG, "
+
+        "혹은 예상 Target SPEC 이탈 중 "
+
+        "하나라도 발생하면 HOLD입니다."
+    )
+
+    choice = st.selectbox(
+
+        "결과",
+
+        [
+            "전체",
+            "PASS",
+            "HOLD",
+            "미검출",
+            "오검출"
+        ]
+    )
+
+    if choice in ["PASS", "HOLD"]:
+
+        result = result[
+            result.Interlock.eq(choice)
+        ]
+
+    elif choice == "미검출":
+
+        result = result[
+
+            (y == 1)
+
+            & (p == 0)
+        ]
+
+    elif choice == "오검출":
+
+        result = result[
+
+            (y == 0)
+
+            & (p == 1)
+        ]
+
+    cols = [
+
+        "LOT",
+
+        "WF",
+
+        "Time",
+
+        "Depo_THK",
+
+        "Particle",
+
+        "Depo_THK_VM",
+
+        "Particle_VM",
+
+        "Total_y",
+
+        "Interlock",
+
+        "Reason"
+    ]
+
+    st.dataframe(
+
+        result[cols],
+
+        hide_index=True,
+
+        width="stretch"
+    )
+
+    csv_button(
+
+        "판정 CSV",
+
+        result,
+
+        "judgment.csv"
+    )
+
+
+# ==================================================
+# 14. Target 예측
+# ==================================================
+
+elif page == "Target 예측":
+
+    inp = {}
+
+    with st.form("manual"):
+
+        cols = st.columns(3)
+
+        for i, c in enumerate(features):
+
+            with cols[i % 3]:
+
+                if c in CAT:
+
+                    inp[c] = st.selectbox(
+
+                        c,
+
+                        train[c].dropna().unique().tolist()
+                    )
+
+                else:
+
+                    inp[c] = st.number_input(
+
+                        c,
+
+                        value=float(
+                            train[c].median()
+                        ),
+
+                        format="%.3f"
+                    )
+
+        submit = st.form_submit_button(
+
+            "예측"
+        )
+
+    if submit:
+
+        out = predict_all(
+
+            pd.DataFrame([inp]),
+
+            specs,
+
+            classifiers,
+
+            regressors
+
+        ).iloc[0]
+
+        a, b, c = st.columns(3)
+
+        a.metric(
+
+            "예상 증착량 (Å)",
+
+            f"{out['Depo_THK_VM']:.2f}"
+        )
+
+        b.metric(
+
+            "예상 Particle 증가량",
+
+            f"{out['Particle_VM']:.2f}"
+        )
+
+        c.metric(
+
+            "판정",
+
+            out["Interlock"]
+        )
+
+        if out["Interlock"] == "HOLD":
+
+            st.error(
+                out["Reason"]
+            )
+
+        else:
+
+            st.success(
+                "예측상 SPEC 정상"
+            )
+
+        st.dataframe(
+
+            pd.DataFrame([
+
+                {
+
+                    "Target": t,
+
+                    "분류":
+
+                        "NG"
+
+                        if out[t + "_Class"]
+
+                        else "OK",
+
+                    "NG 점수":
+                        out[t + "_score"],
+
+                    "임계값":
+                        classifiers[t]["threshold"],
+
+                    "VM":
+                        out[t + "_VM"],
+
+                    "LSL":
+                        specs[t][0],
+
+                    "USL":
+                        specs[t][1],
+
+                    "VM 판정":
+
+                        "NG"
+
+                        if out[t + "_VM_NG"]
+
+                        else "OK"
+                }
+
+                for t in TARGETS
+
+            ]).round(3),
+
+            hide_index=True
+        )
+
+        st.caption(
+
+            "NG 점수는 클래스 가중치 모델의 원점수이며 "
+
+            "보정된 불량 확률이 아닙니다."
+        )
+
+
+# ==================================================
+# 15. 실시간 FDC
+# ==================================================
+
+elif page == "실시간 FDC":
+
+    st.caption(
+
+        "실제 장비 제어가 아닌 Test Wafer 시간순 재생. "
+
+        "HOLD에서 자동으로 일시정지합니다."
+    )
+
+    replay = pd.concat(
+
+        [
+
+            test[
+
+                ["LOT", "WF", "Time"]
+
+                + NUM
+
+                + TARGETS
+
+                + ["Total_y"]
+            ],
+
+            predict_all(
+
+                test,
+
+                specs,
+
+                classifiers,
+
+                regressors
+            )
+        ],
+
+        axis=1
+
+    ).reset_index(drop=True)
+
+    options = [
+
+        c for c in NUM
+
+        if train[c].std() > 0
+    ]
+
+    monitor = st.multiselect(
+
+        "감시 센서",
+
+        options,
+
+        default=[
+
+            c for c in [
+
+                "RF reflect Power Max",
+
+                "etch RF reflect power",
+
+                "pre clean chemical flow rate"
+            ]
+
+            if c in options
+        ]
+    )
+
+    limits = sensor_limits(
+
+        train,
+
+        monitor
+    )
+
+    key = (
+
+        "hold_only_v4",
+
+        tuple(specs.items()),
+
+        int(
+
+            pd.util.hash_pandas_object(
+
+                replay,
+
+                index=False
+
+            ).sum()
+        )
+    )
+
+    if st.session_state.get("fdc_key") != key:
+
+        st.session_state.fdc_key = key
+
+        st.session_state.fdc_pos = 0
+
+        st.session_state.fdc_play = False
+
+        st.session_state.fdc_hold = None
+
+
+    # ==============================================
+    # FDC 자동 재생
+    # ==============================================
+
+    @st.fragment(run_every=1)
+    def fdc():
+
+        a, b, c, d = st.columns(4)
+
+        if a.button("재생 / 재개"):
+
+            if (
+
+                st.session_state.fdc_hold
+
+                == st.session_state.fdc_pos
+            ):
+
+                st.session_state.fdc_pos = min(
+
+                    st.session_state.fdc_pos + 1,
+
+                    len(replay) - 1
+                )
+
+                st.session_state.fdc_hold = None
+
+            st.session_state.fdc_play = True
+
+        if b.button("일시정지"):
+
+            st.session_state.fdc_play = False
+
+        if c.button("다음 Wafer"):
+
+            st.session_state.fdc_pos = min(
+
+                st.session_state.fdc_pos + 1,
+
+                len(replay) - 1
+            )
+
+            st.session_state.fdc_play = False
+
+            st.session_state.fdc_hold = None
+
+        if d.button("초기화"):
+
+            st.session_state.fdc_pos = 0
+
+            st.session_state.fdc_play = False
+
+            st.session_state.fdc_hold = None
+
+        i = st.session_state.fdc_pos
+
+        row = replay.iloc[i]
+
+        st.progress(
+
+            (i + 1) / len(replay)
+        )
+
+        st.write(
+
+            f"Wafer {i + 1} / {len(replay)}  |  "
+
+            f"LOT {row['LOT']}  |  "
+
+            f"WF {row['WF']}"
+        )
+
+        a, b, c = st.columns(3)
+
+        a.metric(
+
+            "Interlock",
+
+            row["Interlock"]
+        )
+
+        b.metric(
+
+            "예상 THK (Å)",
+
+            f"{row['Depo_THK_VM']:.2f}"
+        )
+
+        c.metric(
+
+            "예상 Particle",
+
+            f"{row['Particle_VM']:.2f}"
+        )
+
+
+        # ==========================================
+        # PASS / HOLD 판정
+        # ==========================================
+
+        if row["Interlock"] == "HOLD":
+
+            st.session_state.fdc_play = False
+
+            st.session_state.fdc_hold = i
+
+            st.error(
+
+                "HOLD: " + row["Reason"]
+            )
+
+        else:
+
+            st.session_state.fdc_hold = None
+
+            st.success(
+                "PASS"
+            )
+
+        if i == len(replay) - 1:
+
+            st.session_state.fdc_play = False
+
+        st.write(
+
+            "FDC: "
+
+            + (
+
+                "RUNNING"
+
+                if st.session_state.fdc_play
+
+                else "PAUSED"
+            )
+        )
+
+
+        # ==========================================
+        # 판정 상세
+        # ==========================================
+
+        st.subheader(
+            "판정 상세"
+        )
+
+        st.dataframe(
+
+            pd.DataFrame([
+
+                {
+
+                    "Target": t,
+
+                    "분류":
+
+                        "NG"
+
+                        if row[t + "_Class"]
+
+                        else "OK",
+
+                    "NG 점수":
+                        row[t + "_score"],
+
+                    "임계값":
+                        classifiers[t]["threshold"],
+
+                    "VM":
+                        row[t + "_VM"],
+
+                    "LSL":
+                        specs[t][0],
+
+                    "USL":
+                        specs[t][1],
+
+                    "VM 판정":
+
+                        "NG"
+
+                        if row[t + "_VM_NG"]
+
+                        else "OK"
+                }
+
+                for t in TARGETS
+
+            ]).round(3),
+
+            hide_index=True,
+
+            width="stretch"
+        )
+
+
+        # ==========================================
+        # Sensor Monitoring
+        # ==========================================
+
+        st.subheader(
+            "Sensor Monitoring"
+        )
+
+        st.dataframe(
+
+            sensor_status(
+
+                row,
+
+                limits
+
+            ).round(3),
+
+            hide_index=True,
+
+            width="stretch"
+        )
+
+        st.caption(
+
+            "Sensor CHECK는 3σ 관리한계 이탈 참고이며, "
+
+            "HOLD 조건과는 별개입니다."
+        )
+
+        history = replay.iloc[
+
+            max(0, i - 49):i + 1
+        ]
+
+        a, b = st.columns(2)
+
+        with a:
+
+            st.subheader(
+                "Thickness"
+            )
+
+            st.line_chart(
+
+                history["Depo_THK_VM"]
+            )
+
+        with b:
+
+            st.subheader(
+                "Particle"
+            )
+
+            st.line_chart(
+
+                history["Particle_VM"]
+            )
+
+
+        # ==========================================
+        # HOLD 발생 누적 이력
+        # ==========================================
+
+        st.subheader(
+            "HOLD 발생 이력"
+        )
+
+        visited = replay.iloc[
+            :i + 1
+        ]
+
+        log = visited.loc[
+
+            visited.Interlock.eq("HOLD"),
+
+            [
+                "LOT",
+
+                "WF",
+
+                "Time",
+
+                "Depo_THK_VM",
+
+                "Particle_VM",
+
+                "Interlock",
+
+                "Reason"
+            ]
+        ]
+
+        st.metric(
+
+            "누적 HOLD",
+
+            len(log)
+        )
+
+        st.dataframe(
+
+            log,
+
+            hide_index=True,
+
+            width="stretch"
+        )
+
+        csv_button(
+
+            "HOLD 이력 CSV",
+
+            log,
+
+            "hold_log.csv"
+        )
+
+
+        # ==========================================
+        # 다음 Wafer 자동 재생
+        # ==========================================
+
+        if (
+
+            st.session_state.fdc_play
+
+            and i < len(replay) - 1
+        ):
+
+            st.session_state.fdc_pos = i + 1
+
+    fdc()
