@@ -14,7 +14,7 @@ from sklearn.metrics import (
     f1_score
 )
 
-from pecvd_service import (
+from project3_service import (
     TARGETS,
     CAT,
     NUM,
